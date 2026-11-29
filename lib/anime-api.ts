@@ -1,134 +1,25 @@
 import "server-only"
 
 import type { AnimeSummary, AnimeDetail, Episode, Paginated } from "./types"
+import { mapAnikotoAnime, mapAnikotoEpisode, type AnikotoAnime, type AnikotoEpisode } from "./anikoto-contract"
 
-// Centralized, server-only data source. The upstream provider is never
-// referenced anywhere in the client bundle or the UI.
-const BASE_URL = process.env.ANIME_API_BASE_URL || "https://anikotoapi.site"
-export const ANIME_CACHE_TTL_MS = 3 * 60 * 60 * 1000
-const REVALIDATE_SECONDS = ANIME_CACHE_TTL_MS / 1000
-
-type RawAnime = {
-  id: number
-  title?: string
-  alternative?: string
-  native?: string
-  titles?: string
-  poster?: string
-  background_image?: string
-  description?: string
-  year?: number
-  status?: string
-  score?: string
-  episodes?: string
-  rating?: string
-  duration?: string
-  mal_id?: string | number
-  ani_id?: string | number
-  is_sub?: number
-  is_dub?: number
-  terms_by_type?: Record<string, string[] | undefined>
-}
-
-type RawEpisode = {
-  id: number
-  title?: string
-  number?: number
-  episode_embed_id?: string
-  embed_url?: { sub?: string; dub?: string }
-}
-
-function mapAnime(raw: RawAnime): AnimeSummary {
-  const genres = raw.terms_by_type?.genre ?? []
-  const type = raw.terms_by_type?.type?.[0]
-  return {
-    id: raw.id,
-    animExpoId: raw.id,
-    anikotoSeriesId: String(raw.id),
-    title: raw.title ?? "Untitled",
-    poster: raw.poster ?? "",
-    banner: raw.background_image || undefined,
-    description: raw.description || undefined,
-    year: raw.year || undefined,
-    status: raw.status || undefined,
-    score: raw.score || undefined,
-    episodeCount: raw.episodes || undefined,
-    rating: raw.rating || undefined,
-    type: type || undefined,
-    duration: raw.duration || undefined,
-    titleJapanese: raw.native || undefined,
-    alternativeTitles: raw.alternative ? [raw.alternative] : undefined,
-    malId: raw.mal_id ? String(raw.mal_id) : undefined,
-    aniListId: raw.ani_id ? String(raw.ani_id) : undefined,
-    isSub: raw.is_sub ?? 0,
-    isDub: raw.is_dub ?? 0,
-    genres: Array.isArray(genres) ? genres : [],
-  }
-}
-
-function mapEpisode(raw: RawEpisode): Episode {
-  return {
-    id: raw.id,
-    title: raw.title || `Episode ${raw.number ?? ""}`.trim(),
-    number: raw.number ?? 0,
-    episodeNumber: raw.number ?? undefined,
-    episodeEmbedId: raw.episode_embed_id || undefined,
-    sub: raw.embed_url?.sub || undefined,
-    dub: raw.embed_url?.dub || undefined,
-  }
-}
-
-async function request(path: string, params?: Record<string, string | number | undefined>) {
-  const url = new URL(path, BASE_URL)
-  if (params) {
-    for (const [key, value] of Object.entries(params)) {
-      if (value !== undefined && value !== "") url.searchParams.set(key, String(value))
-    }
-  }
-
-  const res = await fetch(url, {
-    headers: { Accept: "application/json" },
-    next: { revalidate: REVALIDATE_SECONDS },
-  })
-
-  if (!res.ok) {
-    const error = new Error(`Upstream request failed with status ${res.status}`) as Error & { code?: string }
-    if (res.status === 404) error.code = "not_found"
-    throw error
-  }
-
-  const json = await res.json()
-  if (json?.ok === false) {
-    const err = new Error(json?.error || "Not found") as Error & { code?: string }
-    err.code = json?.code
-    throw err
-  }
-  return json
-}
-
-export async function getRecentAnime(page = 1, perPage = 24): Promise<Paginated<AnimeSummary>> {
-  const json = await request("/recent-anime", { page: Math.max(1, page), per_page: Math.min(perPage, 100) })
-  const data: RawAnime[] = json?.data ?? []
-  const pagination = json?.pagination ?? {}
-  return {
-    items: data.map(mapAnime),
-    page: pagination.page ?? page,
-    perPage: pagination.per_page ?? perPage,
-    total: pagination.total ?? data.length,
-    totalPages: pagination.total_pages ?? 1,
-  }
-}
-
-// The upstream has no search endpoint and caps pages at 100 items, so search
-// runs against an in-memory index of the full catalog built on the server.
+const ANIKOTO_API_BASE = "https://anikotoapi.site"
+const API_REVALIDATE_SECONDS = 300
 const INDEX_PAGE_SIZE = 100
-const INDEX_CONCURRENCY = 10
-const INDEX_TTL_MS = 30 * 60 * 1000
+const INDEX_CONCURRENCY = 5
+const INDEX_TTL_MS = 15 * 60 * 1000
 
-type IndexedAnime = { anime: AnimeSummary; title: string; haystack: string }
+type CachedIndexEntry = { anime: AnimeSummary; title: string; haystack: string }
+type CachedIndex = { builtAt: number; entries: CachedIndexEntry[] }
 
-let indexCache: { builtAt: number; entries: IndexedAnime[] } | null = null
-let indexBuild: Promise<IndexedAnime[]> | null = null
+let cachedIndex: CachedIndex | null = null
+let indexRequest: Promise<CachedIndexEntry[]> | null = null
+
+function toRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null
+}
 
 function normalize(value: string) {
   return value
@@ -139,73 +30,134 @@ function normalize(value: string) {
     .trim()
 }
 
-function toIndexed(raw: RawAnime): IndexedAnime {
-  const anime = mapAnime(raw)
-  anime.description = undefined
-  const title = normalize(anime.title)
+function queryUrl(path: string, params?: Record<string, string | number | undefined>) {
+  const url = new URL(path, ANIKOTO_API_BASE)
+  for (const [key, value] of Object.entries(params ?? {})) {
+    if (value !== undefined && value !== "") url.searchParams.set(key, String(value))
+  }
+  return url
+}
+
+async function request(path: string, params?: Record<string, string | number | undefined>) {
+  const response = await fetch(queryUrl(path, params), {
+    headers: { Accept: "application/json" },
+    next: { revalidate: API_REVALIDATE_SECONDS },
+    signal: AbortSignal.timeout(8_000),
+  })
+
+  if (!response.ok) {
+    const error = new Error(`Anikoto request failed (${response.status})`) as Error & { code?: string }
+    if (response.status === 404) error.code = "not_found"
+    throw error
+  }
+
+  const payload: unknown = await response.json()
+  const envelope = toRecord(payload)
+  if (!envelope || envelope.ok === false) {
+    const error = new Error("Anikoto returned an invalid response") as Error & { code?: string }
+    if (envelope?.code === "not_found") error.code = "not_found"
+    throw error
+  }
+  return envelope
+}
+
+function paginationFrom(payload: Record<string, unknown>, fallbackPage: number, fallbackPerPage: number, itemCount: number) {
+  const pagination = toRecord(payload.pagination)
+  const safeNumber = (value: unknown, fallback: number) =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback
+
   return {
-    anime,
-    title,
-    haystack: normalize([raw.title, raw.alternative, raw.native, raw.titles, ...(raw.terms_by_type?.genre ?? [])].filter(Boolean).join(" ")),
+    page: safeNumber(pagination?.page, fallbackPage),
+    perPage: safeNumber(pagination?.per_page, fallbackPerPage),
+    total: safeNumber(pagination?.total, itemCount),
+    totalPages: safeNumber(pagination?.total_pages, 1),
   }
 }
 
-async function fetchIndexPage(page: number): Promise<{ data: RawAnime[]; totalPages: number }> {
-  const json = await request("/recent-anime", { page, per_page: INDEX_PAGE_SIZE })
-  return { data: json?.data ?? [], totalPages: json?.pagination?.total_pages ?? 1 }
+function parseAnimeRows(value: unknown): AnikotoAnime[] {
+  if (!Array.isArray(value)) return []
+  return value.filter((entry): entry is AnikotoAnime => {
+    const record = toRecord(entry)
+    return Boolean(record && typeof record.id === "number" && Number.isFinite(record.id) && record.id > 0)
+  })
 }
 
-async function buildIndex(): Promise<IndexedAnime[]> {
-  const first = await fetchIndexPage(1)
-  const pages: RawAnime[][] = [first.data]
-  const remaining = Array.from({ length: Math.max(0, first.totalPages - 1) }, (_, i) => i + 2)
+async function fetchCatalogPage(page: number): Promise<{ data: AnikotoAnime[]; totalPages: number }> {
+  const payload = await request("/recent-anime", { page, per_page: INDEX_PAGE_SIZE })
+  const data = parseAnimeRows(payload.data)
+  const pagination = toRecord(payload.pagination)
+  const rawTotalPages = pagination?.total_pages
+  const totalPages = typeof rawTotalPages === "number" && Number.isFinite(rawTotalPages)
+    ? Math.max(1, Math.floor(rawTotalPages))
+    : 1
+  return { data, totalPages }
+}
 
-  for (let i = 0; i < remaining.length; i += INDEX_CONCURRENCY) {
-    const batch = remaining.slice(i, i + INDEX_CONCURRENCY)
-    const results = await Promise.allSettled(batch.map(fetchIndexPage))
-    for (const result of results) {
+function createIndexEntry(raw: AnikotoAnime): CachedIndexEntry {
+  const anime = mapAnikotoAnime(raw)
+  anime.description = undefined
+  const title = normalize(anime.title)
+  const terms = toRecord(raw.terms_by_type)
+  const genres = Array.isArray(terms?.genre) ? terms.genre.filter((value): value is string => typeof value === "string") : []
+  const alternatives = [raw.title, raw.alternative, raw.native, raw.titles, ...genres]
+  return { anime, title, haystack: normalize(alternatives.filter((value): value is string => typeof value === "string").join(" ")) }
+}
+
+async function buildIndex(): Promise<CachedIndexEntry[]> {
+  const firstPage = await fetchCatalogPage(1)
+  const pages: AnikotoAnime[][] = [firstPage.data]
+  const pageNumbers = Array.from({ length: firstPage.totalPages - 1 }, (_, index) => index + 2)
+
+  for (let index = 0; index < pageNumbers.length; index += INDEX_CONCURRENCY) {
+    const batch = pageNumbers.slice(index, index + INDEX_CONCURRENCY)
+    const settled = await Promise.allSettled(batch.map(fetchCatalogPage))
+    for (const result of settled) {
       if (result.status === "fulfilled") pages.push(result.value.data)
     }
   }
 
   const seen = new Set<number>()
-  const entries: IndexedAnime[] = []
+  const entries: CachedIndexEntry[] = []
   for (const raw of pages.flat()) {
-    if (!raw?.id || seen.has(raw.id)) continue
+    if (seen.has(raw.id)) continue
     seen.add(raw.id)
-    entries.push(toIndexed(raw))
+    entries.push(createIndexEntry(raw))
   }
   return entries
 }
 
-async function getIndex(): Promise<IndexedAnime[]> {
-  const fresh = indexCache && Date.now() - indexCache.builtAt < INDEX_TTL_MS
-  if (fresh) return indexCache!.entries
+async function getIndex(): Promise<CachedIndexEntry[]> {
+  if (cachedIndex && Date.now() - cachedIndex.builtAt < INDEX_TTL_MS) return cachedIndex.entries
 
-  if (!indexBuild) {
-    indexBuild = buildIndex()
+  if (!indexRequest) {
+    indexRequest = buildIndex()
       .then((entries) => {
-        if (entries.length > 0) indexCache = { builtAt: Date.now(), entries }
+        if (entries.length) cachedIndex = { builtAt: Date.now(), entries }
         return entries
       })
-      .finally(() => {
-        indexBuild = null
-      })
+      .finally(() => { indexRequest = null })
   }
 
-  // Serve a stale index while a rebuild runs in the background.
-  if (indexCache) return indexCache.entries
-  return indexBuild
+  if (cachedIndex) return cachedIndex.entries
+  return indexRequest
 }
 
-function scoreMatch(entry: IndexedAnime, query: string, tokens: string[]) {
+function matchScore(entry: CachedIndexEntry, query: string, tokens: string[]) {
   if (entry.title === query) return 100
   if (entry.title.startsWith(query)) return 80
   if (entry.title.includes(query)) return 60
   if (entry.haystack.includes(query)) return 50
-  if (tokens.every((t) => entry.title.includes(t))) return 40
-  if (tokens.every((t) => entry.haystack.includes(t))) return 30
+  if (tokens.every((token) => entry.title.includes(token))) return 40
+  if (tokens.every((token) => entry.haystack.includes(token))) return 30
   return 0
+}
+
+export async function getRecentAnime(page = 1, perPage = 24): Promise<Paginated<AnimeSummary>> {
+  const safePage = Math.max(1, Math.floor(Number.isFinite(page) ? page : 1))
+  const safePerPage = Math.min(100, Math.max(1, Math.floor(Number.isFinite(perPage) ? perPage : 24)))
+  const payload = await request("/recent-anime", { page: safePage, per_page: safePerPage })
+  const data = parseAnimeRows(payload.data).map(mapAnikotoAnime)
+  return { items: data, ...paginationFrom(payload, safePage, safePerPage, data.length) }
 }
 
 export async function getAnimeCatalog(): Promise<AnimeSummary[]> {
@@ -213,44 +165,53 @@ export async function getAnimeCatalog(): Promise<AnimeSummary[]> {
 }
 
 export async function searchAnime(query: string, page = 1, perPage = 30): Promise<Paginated<AnimeSummary>> {
-  const normalized = normalize(query)
-  if (!normalized) return { items: [], page: 1, perPage, total: 0, totalPages: 0 }
+  const normalizedQuery = normalize(query)
+  const safePerPage = Math.min(100, Math.max(1, Math.floor(Number.isFinite(perPage) ? perPage : 30)))
+  if (!normalizedQuery) return { items: [], page: 1, perPage: safePerPage, total: 0, totalPages: 0 }
 
-  const tokens = normalized.split(" ").filter(Boolean)
   const index = await getIndex()
-
+  const tokens = normalizedQuery.split(" ").filter(Boolean)
   const matches = index
-    .map((entry, order) => ({ entry, order, score: scoreMatch(entry, normalized, tokens) }))
-    .filter((m) => m.score > 0)
-    .sort((a, b) => b.score - a.score || a.order - b.order)
-
+    .map((entry, order) => ({ entry, order, score: matchScore(entry, normalizedQuery, tokens) }))
+    .filter((match) => match.score > 0)
+    .sort((left, right) => right.score - left.score || left.order - right.order)
   const total = matches.length
-  const totalPages = Math.max(1, Math.ceil(total / perPage))
-  const safePage = Math.min(Math.max(1, page), totalPages)
-  const start = (safePage - 1) * perPage
+  const totalPages = Math.max(1, Math.ceil(total / safePerPage))
+  const safePage = Math.min(Math.max(1, Math.floor(Number.isFinite(page) ? page : 1)), totalPages)
+  const start = (safePage - 1) * safePerPage
 
   return {
-    items: matches.slice(start, start + perPage).map((m) => m.entry.anime),
+    items: matches.slice(start, start + safePerPage).map(({ entry }) => entry.anime),
     page: safePage,
-    perPage,
+    perPage: safePerPage,
     total,
     totalPages,
   }
 }
 
 export async function getAnimeDetail(id: string | number): Promise<AnimeDetail | null> {
+  const normalizedId = String(id).trim()
+  if (!/^\d+$/.test(normalizedId) || Number(normalizedId) <= 0) return null
+
   try {
-    const json = await request(`/series/${id}`)
-    const anime: RawAnime | undefined = json?.data?.anime
-    const episodes: RawEpisode[] = json?.data?.episodes ?? []
-    if (!anime) return null
-    return {
-      ...mapAnime(anime),
-      episodes: episodes.map(mapEpisode).sort((a, b) => a.number - b.number),
-    }
-  } catch (err) {
-    const code = (err as { code?: string }).code
-    if (code === "not_found") return null
-    throw err
+    const payload = await request(`/series/${encodeURIComponent(normalizedId)}`)
+    const data = toRecord(payload.data)
+    const anime = toRecord(data?.anime)
+    if (!anime || typeof anime.id !== "number" || !Number.isFinite(anime.id) || anime.id <= 0) return null
+    const rawEpisodes = Array.isArray(data?.episodes) ? data.episodes : []
+    const episodes = rawEpisodes
+      .filter((entry): entry is AnikotoEpisode => {
+        const record = toRecord(entry)
+        return Boolean(record && typeof record.id === "number" && Number.isFinite(record.id) && record.id > 0)
+      })
+      .map(mapAnikotoEpisode)
+      .sort((left, right) => left.number - right.number)
+
+    return { ...mapAnikotoAnime(anime as AnikotoAnime), episodes }
+  } catch (error) {
+    if ((error as { code?: string }).code === "not_found") return null
+    throw error
   }
 }
+
+export type { Episode }

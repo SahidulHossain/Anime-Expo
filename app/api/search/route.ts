@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server"
 import { searchAnime } from "@/lib/anime-api"
-import { mergeOptionalSdkSearch } from "@/lib/anime-sdk"
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url)
@@ -12,9 +11,7 @@ export async function GET(request: Request) {
   }
 
   try {
-    const data = await searchAnime(query, page)
-    const merged = await mergeOptionalSdkSearch(data, query, page)
-    return NextResponse.json(merged)
+    return NextResponse.json(await searchAnime(query, page))
   } catch {
     return NextResponse.json({ error: "Search failed." }, { status: 502 })
   }
