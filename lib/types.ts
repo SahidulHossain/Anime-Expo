@@ -1,7 +1,6 @@
 export interface AnimeSummary {
   id: number
   animExpoId?: number
-  anikotoSeriesId?: string
   title: string
   poster: string
   banner?: string
