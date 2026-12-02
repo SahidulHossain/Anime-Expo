@@ -91,6 +91,7 @@ export function Player({ anime, episode }: { anime: AnimeDetail; episode: Episod
       try {
         const video = frame.contentDocument?.querySelector("video")
         if (!video) return
+
         const onPlaying = () => {
           if (frame !== iframeRef.current) return
           if (video.currentTime > 0) playbackPositionRef.current = video.currentTime
@@ -119,13 +120,15 @@ export function Player({ anime, episode }: { anime: AnimeDetail; episode: Episod
         }
         if (!video.paused && video.currentTime > 0) onPlaying()
       } catch {
-        // Cross-origin embeds cannot be inspected; the UI stays in verification mode.
+        // Cross-origin providers do not expose their internal video element.
       }
     },
     [failover.activeServerId, failover.attemptToken, failover.failServer, failover.markPlaying, failover.markReady],
   )
 
-  useEffect(() => () => videoCleanupRef.current?.(), [failover.attemptToken, streamUrl])
+  useEffect(() => {
+    return () => videoCleanupRef.current?.()
+  }, [episode.id, failover.attemptToken, streamUrl])
   useEffect(() => {
     playbackPositionRef.current = 0
   }, [episode.id])
@@ -204,8 +207,8 @@ export function Player({ anime, episode }: { anime: AnimeDetail; episode: Episod
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_320px] lg:gap-5">
         <div className="min-w-0">
           {/* Player */}
-          <div ref={containerRef} className="overflow-hidden rounded-xl bg-black shadow-xl shadow-black/25 [&:fullscreen]:flex [&:fullscreen]:items-center [&:fullscreen]:justify-center [&:fullscreen>div]:aspect-auto [&:fullscreen>div]:h-full [&:fullscreen>div]:w-full">
-            <div className="relative aspect-video w-full">
+          <div ref={containerRef} className="relative isolate rounded-xl bg-black shadow-xl shadow-black/25 [&:fullscreen]:flex [&:fullscreen]:items-center [&:fullscreen]:justify-center [&:fullscreen>.player-surface]:aspect-auto [&:fullscreen>.player-surface]:h-full [&:fullscreen>.player-surface]:w-full [&:fullscreen>.player-surface]:rounded-none">
+            <div className="player-surface relative z-10 aspect-video w-full overflow-hidden rounded-xl bg-black">
               {streamUrl && failover.phase !== "confirmed_error" && failover.phase !== "idle" ? (
                 <>
                   <iframe
