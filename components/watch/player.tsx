@@ -16,6 +16,7 @@ import {
   Check,
   CircleAlert,
   LoaderCircle,
+  Sparkles,
 } from "lucide-react"
 import type { AnimeDetail, Episode } from "@/lib/types"
 import { recordHistory, useHistory, useWatchlist } from "@/lib/local-store"
@@ -23,6 +24,37 @@ import { cn } from "@/lib/utils"
 import { useServerFailover } from "@/components/watch/use-server-failover"
 
 type StreamType = "sub" | "dub"
+type AmbientColor = [number, number, number]
+
+function extractFrameColors(video: HTMLVideoElement, canvas: HTMLCanvasElement, context: CanvasRenderingContext2D): AmbientColor[] {
+  if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || video.videoWidth === 0 || video.videoHeight === 0) return []
+
+  context.drawImage(video, 0, 0, canvas.width, canvas.height)
+  const { data } = context.getImageData(0, 0, canvas.width, canvas.height)
+  const buckets = new Map<number, { count: number; red: number; green: number; blue: number }>()
+
+  for (let index = 0; index < data.length; index += 16) {
+    const red = data[index]
+    const green = data[index + 1]
+    const blue = data[index + 2]
+    const key = ((red >> 4) << 8) | ((green >> 4) << 4) | (blue >> 4)
+    const bucket = buckets.get(key) ?? { count: 0, red: 0, green: 0, blue: 0 }
+    bucket.count += 1
+    bucket.red += red
+    bucket.green += green
+    bucket.blue += blue
+    buckets.set(key, bucket)
+  }
+
+  return [...buckets.values()]
+    .sort((first, second) => second.count - first.count)
+    .slice(0, 3)
+      .map((bucket) => [
+        Math.round(bucket.red / bucket.count),
+        Math.round(bucket.green / bucket.count),
+        Math.round(bucket.blue / bucket.count),
+      ] as AmbientColor)
+}
 
 export function Player({ anime, episode }: { anime: AnimeDetail; episode: Episode }) {
   const router = useRouter()
@@ -42,6 +74,26 @@ export function Player({ anime, episode }: { anime: AnimeDetail; episode: Episod
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const videoCleanupRef = useRef<(() => void) | null>(null)
   const playbackPositionRef = useRef(0)
+  const ambientCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const ambientEnabledRef = useRef(true)
+  const ambientSamplingControlRef = useRef<() => void>(() => {})
+  const [ambientOn, setAmbientOn] = useState(true)
+  const [ambientPreferenceLoaded, setAmbientPreferenceLoaded] = useState(false)
+  const [ambientColors, setAmbientColors] = useState<AmbientColor[]>([])
+
+  useEffect(() => {
+    const saved = window.localStorage.getItem("animexpo-ambient-mode")
+    if (saved === "true" || saved === "false") setAmbientOn(saved === "true")
+    setAmbientPreferenceLoaded(true)
+  }, [])
+
+  useEffect(() => {
+    if (!ambientPreferenceLoaded) return
+    ambientEnabledRef.current = ambientOn
+    if (!ambientOn) setAmbientColors([])
+    ambientSamplingControlRef.current()
+    window.localStorage.setItem("animexpo-ambient-mode", String(ambientOn))
+  }, [ambientOn, ambientPreferenceLoaded])
 
   useEffect(() => {
     const saved = window.localStorage.getItem("animexpo-episode-layout")
@@ -91,10 +143,51 @@ export function Player({ anime, episode }: { anime: AnimeDetail; episode: Episod
       try {
         const video = frame.contentDocument?.querySelector("video")
         if (!video) return
+        const canvas = ambientCanvasRef.current ?? document.createElement("canvas")
+        canvas.width = 48
+        canvas.height = 27
+        ambientCanvasRef.current = canvas
+        const context = canvas.getContext("2d", { willReadFrequently: true })
+        if (!context) return
+
+        let sampleTimer: number | undefined
+        let isVisible = document.visibilityState === "visible"
+        const stopSampling = () => {
+          if (sampleTimer !== undefined) window.clearInterval(sampleTimer)
+          sampleTimer = undefined
+        }
+        const sampleFrame = () => {
+          if (!ambientEnabledRef.current || !isVisible || frame !== iframeRef.current || video.paused || video.ended) return
+          try {
+            const colors = extractFrameColors(video, canvas, context)
+            if (colors.length > 0) setAmbientColors(colors)
+          } catch {
+            stopSampling()
+            setAmbientColors([])
+          }
+        }
+        const syncSampling = () => {
+          if (!ambientEnabledRef.current || !isVisible || video.paused || video.ended) {
+            stopSampling()
+            return
+          }
+          if (sampleTimer === undefined) {
+            sampleFrame()
+            sampleTimer = window.setInterval(sampleFrame, reducedMotion ? 5200 : 2600)
+          }
+        }
+        const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        ambientSamplingControlRef.current = syncSampling
         const onPlaying = () => {
           if (frame !== iframeRef.current) return
           if (video.currentTime > 0) playbackPositionRef.current = video.currentTime
           failover.markPlaying(token)
+          syncSampling()
+        }
+        const onPause = () => stopSampling()
+        const onVisibilityChange = () => {
+          isVisible = document.visibilityState === "visible"
+          syncSampling()
         }
         const onTimeUpdate = () => {
           if (frame !== iframeRef.current) return
@@ -108,24 +201,41 @@ export function Player({ anime, episode }: { anime: AnimeDetail; episode: Episod
           void video.play().catch(() => undefined)
         }
         video.addEventListener("playing", onPlaying)
+        video.addEventListener("pause", onPause)
+        video.addEventListener("ended", onPause)
         video.addEventListener("timeupdate", onTimeUpdate)
         video.addEventListener("loadedmetadata", resume)
         video.addEventListener("error", onError)
+        document.addEventListener("visibilitychange", onVisibilityChange)
+        const observer = typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver(([entry]) => {
+          isVisible = entry.isIntersecting && document.visibilityState === "visible"
+          syncSampling()
+        })
+        if (containerRef.current) observer?.observe(containerRef.current)
         videoCleanupRef.current = () => {
+          stopSampling()
+          if (ambientSamplingControlRef.current === syncSampling) ambientSamplingControlRef.current = () => {}
+          observer?.disconnect()
+          document.removeEventListener("visibilitychange", onVisibilityChange)
           video.removeEventListener("playing", onPlaying)
+          video.removeEventListener("pause", onPause)
+          video.removeEventListener("ended", onPause)
           video.removeEventListener("timeupdate", onTimeUpdate)
           video.removeEventListener("loadedmetadata", resume)
           video.removeEventListener("error", onError)
         }
         if (!video.paused && video.currentTime > 0) onPlaying()
       } catch {
-        // Cross-origin embeds cannot be inspected; the UI stays in verification mode.
+        // Cross-origin frames and tainted media cannot expose pixels; no substitute colors are used.
       }
     },
     [failover.activeServerId, failover.attemptToken, failover.failServer, failover.markPlaying, failover.markReady],
   )
 
-  useEffect(() => () => videoCleanupRef.current?.(), [failover.attemptToken, streamUrl])
+  useEffect(() => {
+    setAmbientColors([])
+    return () => videoCleanupRef.current?.()
+  }, [episode.id, failover.attemptToken, streamUrl])
   useEffect(() => {
     playbackPositionRef.current = 0
   }, [episode.id])
@@ -204,8 +314,24 @@ export function Player({ anime, episode }: { anime: AnimeDetail; episode: Episod
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_320px] lg:gap-5">
         <div className="min-w-0">
           {/* Player */}
-          <div ref={containerRef} className="overflow-hidden rounded-xl bg-black shadow-xl shadow-black/25 [&:fullscreen]:flex [&:fullscreen]:items-center [&:fullscreen]:justify-center [&:fullscreen>div]:aspect-auto [&:fullscreen>div]:h-full [&:fullscreen>div]:w-full">
-            <div className="relative aspect-video w-full">
+          <div ref={containerRef} className="relative isolate rounded-xl bg-black shadow-xl shadow-black/25 [&:fullscreen]:flex [&:fullscreen]:items-center [&:fullscreen]:justify-center [&:fullscreen>.player-surface]:aspect-auto [&:fullscreen>.player-surface]:h-full [&:fullscreen>.player-surface]:w-full [&:fullscreen>.player-surface]:rounded-none">
+            <div className="pointer-events-none absolute -inset-x-[12%] -inset-y-[20%] z-0 overflow-visible" aria-hidden="true">
+              {ambientOn && ambientColors.map((color, index) => (
+                <span
+                  key={index}
+                  className={cn(
+                    "absolute h-[88%] w-[62%] rounded-full blur-[54px] opacity-35 transition-colors duration-[2400ms] motion-reduce:transition-none",
+                    index === 0 ? "left-[-2%] top-[0%]" : index === 1 ? "left-[34%] top-[12%]" : "right-[-2%] top-[2%]",
+                  )}
+                  style={{
+                    backgroundColor: `rgb(${color[0]} ${color[1]} ${color[2]})`,
+                    WebkitMaskImage: "radial-gradient(ellipse at center, #000 8%, transparent 72%)",
+                    maskImage: "radial-gradient(ellipse at center, #000 8%, transparent 72%)",
+                  }}
+                />
+              ))}
+            </div>
+            <div className="player-surface relative z-10 aspect-video w-full overflow-hidden rounded-xl bg-black">
               {streamUrl && failover.phase !== "confirmed_error" && failover.phase !== "idle" ? (
                 <>
                   <iframe
@@ -357,6 +483,20 @@ export function Player({ anime, episode }: { anime: AnimeDetail; episode: Episod
                 />
                 Auto-play Next
               </label>
+
+              <button
+                type="button"
+                onClick={() => setAmbientOn((enabled) => !enabled)}
+                aria-pressed={ambientOn}
+                title="Ambient Mode samples accessible video frames; isolated embeds may not allow sampling."
+                className={cn(
+                  "inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors",
+                  ambientOn ? "border-white/15 bg-white/5 text-foreground" : "border-white/10 bg-secondary/50 text-muted-foreground hover:bg-secondary",
+                )}
+              >
+                <Sparkles className="size-4" />
+                Ambient {ambientOn ? "On" : "Off"}
+              </button>
 
               <button
                 type="button"
