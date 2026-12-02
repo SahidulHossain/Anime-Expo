@@ -80,6 +80,7 @@ export function Player({ anime, episode }: { anime: AnimeDetail; episode: Episod
   const [ambientOn, setAmbientOn] = useState(true)
   const [ambientPreferenceLoaded, setAmbientPreferenceLoaded] = useState(false)
   const [ambientColors, setAmbientColors] = useState<AmbientColor[]>([])
+  const [ambientStatus, setAmbientStatus] = useState<"pending" | "available" | "unavailable">("pending")
 
   useEffect(() => {
     const saved = window.localStorage.getItem("animexpo-ambient-mode")
@@ -140,15 +141,22 @@ export function Player({ anime, episode }: { anime: AnimeDetail; episode: Episod
       failover.markReady(token)
       videoCleanupRef.current?.()
       videoCleanupRef.current = null
+      setAmbientStatus("pending")
       try {
         const video = frame.contentDocument?.querySelector("video")
-        if (!video) return
+        if (!video) {
+          setAmbientStatus("unavailable")
+          return
+        }
         const canvas = ambientCanvasRef.current ?? document.createElement("canvas")
         canvas.width = 48
         canvas.height = 27
         ambientCanvasRef.current = canvas
         const context = canvas.getContext("2d", { willReadFrequently: true })
-        if (!context) return
+        if (!context) {
+          setAmbientStatus("unavailable")
+          return
+        }
 
         let sampleTimer: number | undefined
         let isVisible = document.visibilityState === "visible"
@@ -160,10 +168,14 @@ export function Player({ anime, episode }: { anime: AnimeDetail; episode: Episod
           if (!ambientEnabledRef.current || !isVisible || frame !== iframeRef.current || video.paused || video.ended) return
           try {
             const colors = extractFrameColors(video, canvas, context)
-            if (colors.length > 0) setAmbientColors(colors)
+            if (colors.length > 0) {
+              setAmbientColors(colors)
+              setAmbientStatus("available")
+            }
           } catch {
             stopSampling()
             setAmbientColors([])
+            setAmbientStatus("unavailable")
           }
         }
         const syncSampling = () => {
@@ -226,7 +238,7 @@ export function Player({ anime, episode }: { anime: AnimeDetail; episode: Episod
         }
         if (!video.paused && video.currentTime > 0) onPlaying()
       } catch {
-        // Cross-origin frames and tainted media cannot expose pixels; no substitute colors are used.
+        setAmbientStatus("unavailable")
       }
     },
     [failover.activeServerId, failover.attemptToken, failover.failServer, failover.markPlaying, failover.markReady],
@@ -234,6 +246,7 @@ export function Player({ anime, episode }: { anime: AnimeDetail; episode: Episod
 
   useEffect(() => {
     setAmbientColors([])
+    setAmbientStatus("pending")
     return () => videoCleanupRef.current?.()
   }, [episode.id, failover.attemptToken, streamUrl])
   useEffect(() => {
@@ -488,7 +501,7 @@ export function Player({ anime, episode }: { anime: AnimeDetail; episode: Episod
                 type="button"
                 onClick={() => setAmbientOn((enabled) => !enabled)}
                 aria-pressed={ambientOn}
-                title="Ambient Mode samples accessible video frames; isolated embeds may not allow sampling."
+                title="Ambient Mode uses live video frames when the selected provider allows frame access."
                 className={cn(
                   "inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors",
                   ambientOn ? "border-white/15 bg-white/5 text-foreground" : "border-white/10 bg-secondary/50 text-muted-foreground hover:bg-secondary",
@@ -497,6 +510,11 @@ export function Player({ anime, episode }: { anime: AnimeDetail; episode: Episod
                 <Sparkles className="size-4" />
                 Ambient {ambientOn ? "On" : "Off"}
               </button>
+              {ambientOn && ambientStatus === "unavailable" && (
+                <p className="col-span-2 text-center text-[11px] leading-relaxed text-amber-200/80 sm:col-span-full" role="status">
+                  Live ambient colors are unavailable for this stream because its isolated player does not expose video frames to AnimExpo.
+                </p>
+              )}
 
               <button
                 type="button"
