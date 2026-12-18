@@ -12,13 +12,13 @@ export const doomsdayMovieSources: MovieEmbedSource[] = [
     id: "server_1",
     label: "Server 1",
     language: "English",
-    embedUrl: "https://player.vidfast.vc/movie/tt21357150",
+    embedUrl: "https://www.vidy.st/movie/1003596?color=DC2626",
   },
   {
     id: "server_2",
     label: "Server 2",
     language: "Multi Language",
-    embedUrl: "https://www.vidy.st/movie/1003596?color=DC2626",
+    embedUrl: "https://www.viduki.net/1/movie/1003596",
   },
 ]
 
