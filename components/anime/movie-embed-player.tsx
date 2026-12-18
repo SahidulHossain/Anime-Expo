@@ -2,14 +2,14 @@
 
 import { useEffect, useState } from "react"
 import { AlertTriangle, Check, LoaderCircle, Play, Shield, VideoOff } from "lucide-react"
-import { doomsdayMovieSources, isApprovedEmbedUrl, type MovieEmbedServerId } from "@/lib/movie-embed-sources"
+import { doomsdayMovieSources, isConfiguredEmbedUrl, type MovieEmbedServerId } from "@/lib/movie-embed-sources"
 
-type PlayerStatus = "loading" | "ready" | "error" | "unavailable"
+type PlayerStatus = "loading" | "loaded" | "error" | "unavailable"
 
 export function MovieEmbedPlayer() {
-  const [selectedServer, setSelectedServer] = useState<MovieEmbedServerId>("server-1")
+  const [selectedServer, setSelectedServer] = useState<MovieEmbedServerId>("server_1")
   const activeSource = doomsdayMovieSources.find((source) => source.id === selectedServer) ?? doomsdayMovieSources[0]
-  const hasSource = isApprovedEmbedUrl(activeSource.embedUrl)
+  const hasSource = isConfiguredEmbedUrl(activeSource.embedUrl)
   const [status, setStatus] = useState<PlayerStatus>(hasSource ? "loading" : "unavailable")
 
   useEffect(() => {
@@ -23,7 +23,7 @@ export function MovieEmbedPlayer() {
   function selectServer(serverId: MovieEmbedServerId) {
     setSelectedServer(serverId)
     const source = doomsdayMovieSources.find((item) => item.id === serverId)
-    setStatus(source && isApprovedEmbedUrl(source.embedUrl) ? "loading" : "unavailable")
+    setStatus(source && isConfiguredEmbedUrl(source.embedUrl) ? "loading" : "unavailable")
   }
 
   return (
@@ -44,25 +44,26 @@ export function MovieEmbedPlayer() {
         <div className="relative aspect-video w-full bg-black">
           {hasSource ? (
             <>
-              {status !== "ready" && (
+              {status !== "loaded" && (
                 <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-black px-5 text-center" role="status" aria-live="polite">
                   {status === "loading" && <LoaderCircle className="size-7 animate-spin text-emerald-400" aria-hidden="true" />}
                   {status === "error" && <AlertTriangle className="size-7 text-amber-300" aria-hidden="true" />}
                   <p className="text-sm font-semibold text-white">
-                    {status === "loading" ? "Connecting to selected server…" : "This player could not be loaded"}
+                    {status === "loading" ? "Connecting to selected server…" : "This embed could not be confirmed"}
                   </p>
-                  {status === "error" && <p className="max-w-sm text-xs leading-relaxed text-white/55">Try the other server or check the configured embed source.</p>}
+                  {status === "error" && <p className="max-w-sm text-xs leading-relaxed text-white/55">The source may be unavailable or may not allow embedding. Try the other server or check the embed URL.</p>}
                 </div>
               )}
               <iframe
                 key={activeSource.id}
-                src={activeSource.embedUrl ?? undefined}
+                src={activeSource.embedUrl}
                 title={`Avengers: Doomsday — ${activeSource.language} player`}
                 className="absolute inset-0 size-full border-0"
-                allow="fullscreen; picture-in-picture; encrypted-media"
+                style={{ width: "100%", height: "100%" }}
+                allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
                 allowFullScreen
                 referrerPolicy="strict-origin-when-cross-origin"
-                onLoad={() => setStatus("ready")}
+                onLoad={() => setStatus("loaded")}
                 onError={() => setStatus("error")}
               />
             </>
@@ -72,8 +73,8 @@ export function MovieEmbedPlayer() {
                 <VideoOff className="size-5" aria-hidden="true" />
               </span>
               <div>
-                <p className="text-sm font-semibold text-white">Server unavailable</p>
-                <p className="mx-auto mt-1 max-w-sm text-xs leading-relaxed text-white/55">No approved embed source is configured for {activeSource.language}. Check back later or select the other server.</p>
+                <p className="text-sm font-semibold text-white">Embed URL not configured</p>
+                <p className="mx-auto mt-1 max-w-sm text-xs leading-relaxed text-white/55">Add an HTTPS embed URL for {activeSource.language} in lib/movie-embed-sources.ts, or select the other server.</p>
               </div>
             </div>
           )}
@@ -107,7 +108,7 @@ export function MovieEmbedPlayer() {
         </div>
         <p className="flex items-center gap-1.5 text-[10px] leading-relaxed text-white/40 sm:max-w-56 sm:justify-end sm:text-right">
           <Shield className="size-3 shrink-0 text-emerald-400/70" aria-hidden="true" />
-          {status === "loading" ? "Loading selected server" : status === "ready" ? "Player connected" : status === "error" ? "Player failed to respond" : "Waiting for an approved source"}
+          {status === "loading" ? "Loading selected server" : status === "loaded" ? "Embed loaded; playback is not verified" : status === "error" ? "Embed unavailable or blocked" : "Waiting for an embed URL"}
         </p>
       </div>
     </section>
