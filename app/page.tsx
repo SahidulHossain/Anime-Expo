@@ -6,6 +6,7 @@ import { Hero } from "@/components/home/hero"
 import { ContinueWatching } from "@/components/home/continue-watching"
 import { getTopRatedPicks, getUpcoming } from "@/lib/home-catalog"
 import { getAnimeCatalog } from "@/lib/anime-api"
+import { DoomsdaySpecialCard } from "@/components/doomsday/doomsday-special-card"
 
 export const revalidate = 10800
 
@@ -43,6 +44,7 @@ export default async function HomePage() {
   return (
     <main>
       {featured && <Hero anime={featured} slides={slides.length > 0 ? slides : [featured]} />}
+      <DoomsdaySpecialCard />
 
       <ContinueWatching />
 
